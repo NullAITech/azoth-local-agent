@@ -91,11 +91,17 @@ def run_mcp_server():
             send_response(req_id, None, {"code": -32600, "message": "Invalid Request: missing or non-string method"})
             continue
 
+        # JSON-RPC 2.0: a Request object without an "id" member is a
+        # Notification. Notifications MUST NOT be answered with any response,
+        # including error responses (e.g. method-not-found must stay silent).
+        is_notification = "id" not in req
+
         params = req.get("params", {})
         if params is None:
             params = {}
         if not isinstance(params, dict):
-            send_response(req_id, None, {"code": -32602, "message": "Invalid params: expected JSON object"})
+            if not is_notification:
+                send_response(req_id, None, {"code": -32602, "message": "Invalid params: expected JSON object"})
             continue
 
         if method == "initialize":
@@ -162,7 +168,8 @@ def run_mcp_server():
                 send_response(req_id, None, {"code": -32000, "message": f"Tool execution failed: {e}"})
             continue
 
-        send_response(req_id, None, {"code": -32601, "message": f"Method not found: {method}"})
+        if not is_notification:
+            send_response(req_id, None, {"code": -32601, "message": f"Method not found: {method}"})
 
 
 if __name__ == "__main__":

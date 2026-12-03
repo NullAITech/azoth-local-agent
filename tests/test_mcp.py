@@ -98,3 +98,99 @@ def test_mcp_stdio_server_lifecycle():
         proc.stdin.close()
         proc.terminate()
         proc.wait(timeout=3)
+
+
+class _RpcHarness:
+    """Subprocess JSON-RPC client over stdio for mcp_server.py."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "mcp_server.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, cwd=str(ROOT),
+        )
+        self._rpc(1, "initialize", {})  # enter protocol
+
+    def _rpc(self, req_id, method, params):
+        self.proc.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline())
+
+    def send_raw(self, s):
+        self.proc.stdin.write(s + "\n")
+        self.proc.stdin.flush()
+
+    def read_any(self, timeout=3.0):
+        """Blocking read; raises on nothing available within timeout."""
+        import select
+        r, _, _ = select.select([self.proc.stdout], [], [], timeout)
+        if not r:
+            raise AssertionError("expected a response line but got none")
+        line = self.proc.stdout.readline()
+        return json.loads(line)
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.terminate()
+        self.proc.wait(timeout=3)
+
+
+def test_mcp_notification_gets_no_response():
+    """RFC/JSON-RPC 2.0: a Notification (no 'id') must NEVER draw a response,
+    including for unknown methods. Only recognized no-op notifications return
+    nothing; everything must stay silent."""
+    import select
+    h = _RpcHarness()
+    try:
+        # Unknown notification method -> server must stay silent.
+        h.send_raw(json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/canceled", "params": {}}))
+        ready, _, _ = select.select([h.proc.stdout], [], [], 1.0)
+        assert not ready, "notification must not produce a response"
+
+        # Even malformed-params notification must not be answered.
+        h.send_raw(json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": "nope"}))
+        ready, _, _ = select.select([h.proc.stdout], [], [], 1.0)
+        assert not ready, "notification must not produce a response"
+
+        # Server must still be fully responsive to a real request afterwards.
+        resp = h._rpc(99, "ping", {})
+        assert resp["id"] == 99 and "result" in resp
+    finally:
+        h.close()
+
+
+def test_mcp_error_branches():
+    """JSON-RPC protocol error branches must return the correct error codes."""
+    h = _RpcHarness()
+    try:
+        # 1. Malformed JSON -> -32700 Parse error, echoing null id.
+        h.send_raw("this is not json {{{{")
+        err = h.read_any()
+        assert err["error"]["code"] == -32700
+
+        # 2. Non-dict request -> -32600 Invalid Request.
+        h.send_raw("42")
+        err = h.read_any()
+        assert err["error"]["code"] == -32600
+
+        # 3. Request with no method -> -32600 Invalid Request.
+        h.send_raw(json.dumps({"jsonrpc": "2.0", "id": 3, "params": {}}))
+        err = h.read_any()
+        assert err["error"]["code"] == -32600
+
+        # 4. Known method, invalid params -> -32602.
+        err = h._rpc(4, "initialize", "not-a-dict")
+        assert err["error"]["code"] == -32602
+
+        # 5. Unknown method (has id) -> -32601, unlike notifications.
+        err = h._rpc(5, "bogus/method", {})
+        assert err["error"]["code"] == -32601
+
+        # 6. tools/call with unknown tool -> -32602 (name/args validation).
+        err = h._rpc(6, "tools/call", {"name": 123})
+        assert err["error"]["code"] == -32602
+    finally:
+        h.close()
